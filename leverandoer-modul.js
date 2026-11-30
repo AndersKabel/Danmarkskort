@@ -2915,7 +2915,7 @@ function _kontaktHTML(ikon, label, vaerdi) {
 
 function _bemaerkHTML(v) {
   const t = String(v || "").trim();
-  return t ? `<div class="lev-popup-row">💬 <em>${_esc(t)}</em></div>` : "";
+  return t ? `<div class="lev-popup-row">💬 <em>${_esc(t).replace(/\r?\n/g, "<br>")}</em></div>` : "";
 }
 
 // Adresse i enhedspopup. Stationspopups skriver selv deres adresse ud — den
@@ -2932,7 +2932,7 @@ function _adresseHTML(v) {
 function _katBemaerkHTML(st, katId) {
   if (!st || !katId) return "";
   const t = String(st.katBemærkning?.[katId] || "").trim();
-  return t ? `<div class="lev-popup-row">💬 <em>${_esc(t)}</em></div>` : "";
+  return t ? `<div class="lev-popup-row">💬 <em>${_esc(t).replace(/\r?\n/g, "<br>")}</em></div>` : "";
 }
 
 // Link til vejledning e.l. — vises kun når der faktisk er et link.
@@ -3813,7 +3813,7 @@ function _materielHTML(st, kunKats) {
     + kats.map(k => {
         const bem = String(st.katBemærkning?.[k.id] || "").trim();
         return `<div style="font-size:12px;padding:1px 6px 1px 20px">${k.ikon} ${_esc(k.navn)}`
-          + `${bem ? ` — <em>${_esc(bem)}</em>` : ""}</div>`;
+          + `${bem ? ` — <em>${_esc(bem).replace(/\r?\n/g, "<br>")}</em>` : ""}</div>`;
       }).join("");
 }
 
