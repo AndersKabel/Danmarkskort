@@ -745,6 +745,60 @@ fetch("Statsveje")
   })
   .catch(err => console.warn("Statsveje ikke fundet:", err.message));
 
+/***************************************************
+ * Km-pæle (alle statsveje, fra "KM pæle på alle Statsveje")
+ * Søg fx "MTV M11 Ø 79", "M11 Ø 79", "m14 s 35/8 f2".
+ * KmPaele.json hentes først, når man søger på et vejnummer (Mxx).
+ * Række: [søgenøgle, forkortelse, vejtype, vejkategori, lat, lon]
+ ***************************************************/
+var kmPaele = null;          // null = ikke hentet endnu
+var kmPaeleHentes = null;    // Promise mens filen hentes
+
+function hentKmPaele() {
+  if (kmPaele) return Promise.resolve(kmPaele);
+  if (!kmPaeleHentes) {
+    kmPaeleHentes = fetch("KmPaele.json")
+      .then(function(r) { if (!r.ok) throw new Error("HTTP " + r.status); return r.json(); })
+      .then(function(data) {
+        kmPaele = Array.isArray(data) ? data : [];
+        console.log("Km-pæle indlæst:", kmPaele.length, "poster");
+        return kmPaele;
+      })
+      .catch(function(err) {
+        console.warn("KmPaele.json ikke fundet:", err.message);
+        kmPaeleHentes = null;   // prøv igen ved næste søgning
+        return [];
+      });
+  }
+  return kmPaeleHentes;
+}
+
+function _kmNorm(s) {
+  return String(s || "").toUpperCase().replace(/\s+/g, " ").trim().replace(/^MTV /, "");
+}
+
+// Returnerer søgeresultater i samme form som "statsvej", så liste, markør
+// og infoboks (renderStatsvejFromStatsvejsObj) virker som for Statsveje.
+function soegKmPaele(query) {
+  var q = _kmNorm(query).replace(/(\d)\/0(?=\s|$)/, "$1");   // "79/0" = "79"
+  if (!/^M\d+( |$)/.test(q)) return Promise.resolve([]);
+  var vej = q.split(" ")[0];
+  return hentKmPaele().then(function(rows) {
+    var exact = [], variant = [], prefix = [];
+    for (var i = 0; i < rows.length; i++) {
+      var k = rows[i][0];
+      if (k.split(" ")[0] !== vej) continue;                              // kun samme vejnummer (M1 ≠ M11)
+      if (k === q) exact.push(rows[i]);
+      else if (k.indexOf(q + " ") === 0) variant.push(rows[i]);            // fx samme km på en rampe (F6)
+      else if (k.indexOf(q) === 0 || _kmNorm(rows[i][1]).indexOf(q) === 0) prefix.push(rows[i]);
+    }
+    return exact.concat(variant, prefix).slice(0, 30).map(function(r) {
+      var data = { navn: r[1], type: r[2], vejkategori: r[3], lat: r[4], lon: r[5], coords: [r[4], r[5]] };
+      return { type: "statsvej", navn: r[1], adresse: "", coords: data.coords, data: data };
+    });
+  });
+}
+
 function clearStatsvejLine() {
   if (currentStatsvejLine && map.hasLayer(currentStatsvejLine)) {
     map.removeLayer(currentStatsvejLine);
@@ -5095,6 +5149,8 @@ function doSearch(query, listElement) {
   let roadPromise;
   let strandPromise;
   let orsPromise;
+  // Km-pæle (kun dansk søgning)
+  let kmPromise = foreignOnly ? Promise.resolve([]) : soegKmPaele(query).catch(() => []);
 
   if (foreignOnly) {
     // Når "Udland" er slået til:
@@ -5127,9 +5183,10 @@ function doSearch(query, listElement) {
     stedPromise,
     roadPromise,
     strandPromise,
-    orsPromise
+    orsPromise,
+    kmPromise
   ])
-  .then(([addrData, stedData, roadData, strandData, orsData]) => {
+  .then(([addrData, stedData, roadData, strandData, orsData, kmData]) => {
     // Svaret kom efter at feltet blev tømt eller ændret: forældet, vis det ikke
     if (searchInput.value.trim() !== query) return;
     listElement.innerHTML = "";
@@ -5208,6 +5265,7 @@ function doSearch(query, listElement) {
         ...(strandData || []),
         ...customResults,
         ...statsvejsResults,
+        ...(kmData || []),
         ...orsResults
       ];
     }
