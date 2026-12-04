@@ -813,7 +813,11 @@ var _kmPaeleVej = null;     // vejnummer -> rækker (bygges første gang)
   st.textContent =
     ".evanet-boks{display:none;margin-top:6px;padding:5px 7px;border:1px solid #c9d3de;border-radius:4px;background:#f4f7fb;}" +
     ".evanet-snurre{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-2px;border:2px solid #c9d3de;border-top-color:#2980b9;border-radius:50%;animation:evanetSnurre .8s linear infinite;}" +
-    "@keyframes evanetSnurre{to{transform:rotate(360deg)}}";
+    "@keyframes evanetSnurre{to{transform:rotate(360deg)}}" +
+    ".evanet-top{display:flex;align-items:flex-start;gap:6px;}" +
+    ".evanet-top>span{flex:1;}" +
+    ".evanet-kopier{flex:none;font-size:11px;padding:1px 6px;border:1px solid #9fb3c8;border-radius:3px;background:#fff;cursor:pointer;white-space:nowrap;}" +
+    ".evanet-kopier:hover{background:#e6eef7;}";
   document.head.appendChild(st);
 })();
 
@@ -828,6 +832,14 @@ function _evaBoks() {
     lower.appendChild(el);
   }
   return el;
+}
+
+// Eva.Net kender kun hele km endnu: "MTV M12 V 13/7 F5 TILK 2 M4" -> "MTV M12 V 13"
+function evaNetKopiTekst(navn) {
+  var m = String(navn || "").match(/^((?:MTV )?\S+ \S+ \d+)(?:\/\d+)?(?:\s|$)/);
+  if (m) return m[1];
+  var t = String(navn || "").split(" ");                 // ingen km (fx Øresund-ramper): vej + retning
+  return t.slice(0, t[0] === "MTV" ? 3 : 2).join(" ");
 }
 
 function rydEvaNetBoks() {
@@ -866,11 +878,21 @@ function visEvaNetBoks(admNr, lat, lon) {
       if (d < bd) { bd = d; best = liste[i]; }
     }
     if (!best || Math.sqrt(bd) > 150) { el.innerHTML = ""; el.style.display = "none"; return; }
-    var h = "<strong>Eva.Net:</strong> " + (best[6] || best[1]);
-    if (best[2]) h += "<br><strong>Vejtype:</strong> " + best[2];
-    if (best[3]) h += "<br><strong>Vejkategori:</strong> " + best[3];
+    var kopi = evaNetKopiTekst(best[1]);
+    var h = '<div class="evanet-top"><span><strong>Eva.Net:</strong> ' + (best[6] || best[1]) + '</span>' +
+            '<button type="button" class="evanet-kopier" title="Kopierer: ' + kopi + '">Kopier til Eva.Net</button></div>';
+    var linjer = [];
+    if (best[2]) linjer.push("<strong>Vejtype:</strong> " + best[2]);
+    if (best[3]) linjer.push("<strong>Vejkategori:</strong> " + best[3]);
+    h += linjer.join("<br>");
     el.innerHTML = h;
     el.style.display = "block";
+    var knap = el.querySelector(".evanet-kopier");
+    if (knap) knap.addEventListener("click", function(ev) {
+      ev.stopPropagation();
+      copyToClipboard(kopi);
+      showCopyPopup("Kopieret: " + kopi);
+    });
   });
 }
 
