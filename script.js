@@ -799,6 +799,81 @@ function soegKmPaele(query) {
   });
 }
 
+/***************************************************
+ * Eva.Net-boks (Anders 04.12.2026)
+ * Ved klik på en statsvej vises den nærmeste km-pæl fra KmPaele.json
+ * (samme vej, højst 150 m væk) i en lille boks under VD's oplysninger:
+ * Eva.Net-forkortelse (maks. 30 tegn), vejtype og vejkategori.
+ ***************************************************/
+var _evaToken = 0;          // nyeste klik vinder (gamle svar ignoreres)
+var _kmPaeleVej = null;     // vejnummer -> rækker (bygges første gang)
+
+(function _evaStil() {
+  var st = document.createElement("style");
+  st.textContent =
+    ".evanet-boks{display:none;margin-top:6px;padding:5px 7px;border:1px solid #c9d3de;border-radius:4px;background:#f4f7fb;}" +
+    ".evanet-snurre{display:inline-block;width:12px;height:12px;margin-right:6px;vertical-align:-2px;border:2px solid #c9d3de;border-top-color:#2980b9;border-radius:50%;animation:evanetSnurre .8s linear infinite;}" +
+    "@keyframes evanetSnurre{to{transform:rotate(360deg)}}";
+  document.head.appendChild(st);
+})();
+
+function _evaBoks() {
+  var el = document.getElementById("evanetInfo");
+  if (!el) {
+    var lower = document.querySelector("#statsvejInfoBox .info-lower-box");
+    if (!lower) return null;
+    el = document.createElement("div");
+    el.id = "evanetInfo";
+    el.className = "evanet-boks";
+    lower.appendChild(el);
+  }
+  return el;
+}
+
+function rydEvaNetBoks() {
+  _evaToken++;
+  var el = document.getElementById("evanetInfo");
+  if (el) { el.innerHTML = ""; el.style.display = "none"; }
+}
+
+function visEvaNetBoks(admNr, lat, lon) {
+  var token = ++_evaToken;
+  var el = _evaBoks();
+  if (!el) return;
+  if (admNr == null || String(admNr).trim() === "" || lat == null || lon == null) {
+    el.innerHTML = ""; el.style.display = "none"; return;
+  }
+  var vej = "M" + String(admNr).trim();
+  if (!kmPaele) {   // første gang: filen hentes – vis snurre-cirkel
+    el.innerHTML = '<span class="evanet-snurre"></span>Henter Eva.Net …';
+    el.style.display = "block";
+  }
+  hentKmPaele().then(function(rows) {
+    if (token !== _evaToken) return;
+    if (!_kmPaeleVej && rows.length) {
+      _kmPaeleVej = new Map();
+      rows.forEach(function(r) {
+        var v = r[0].split(" ")[0];
+        if (!_kmPaeleVej.has(v)) _kmPaeleVej.set(v, []);
+        _kmPaeleVej.get(v).push(r);
+      });
+    }
+    var liste = (_kmPaeleVej && _kmPaeleVej.get(vej)) || [];
+    var cosLat = Math.cos(lat * Math.PI / 180), best = null, bd = Infinity;
+    for (var i = 0; i < liste.length; i++) {
+      var dy = (liste[i][4] - lat) * 111320, dx = (liste[i][5] - lon) * 111320 * cosLat;
+      var d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = liste[i]; }
+    }
+    if (!best || Math.sqrt(bd) > 150) { el.innerHTML = ""; el.style.display = "none"; return; }
+    var h = "<strong>Eva.Net:</strong> " + (best[6] || best[1]);
+    if (best[2]) h += "<br><strong>Vejtype:</strong> " + best[2];
+    if (best[3]) h += "<br><strong>Vejkategori:</strong> " + best[3];
+    el.innerHTML = h;
+    el.style.display = "block";
+  });
+}
+
 function clearStatsvejLine() {
   if (currentStatsvejLine && map.hasLayer(currentStatsvejLine)) {
     map.removeLayer(currentStatsvejLine);
@@ -830,6 +905,7 @@ function findNearbyStatsveje(lat, lon) {
 function renderStatsvejFromStatsvejsObj(statsObj) {
   var el  = document.getElementById("statsvejInfo");
   var box = document.getElementById("statsvejInfoBox");
+  rydEvaNetBoks();
   if (!el || !box || !statsObj) return;
 
   var navn      = statsObj.navn        || "";
@@ -5580,6 +5656,7 @@ function visStatsvejBox(statsvejData, lat, lon) {
 
     if (hasStatsvej) {
       document.getElementById("statsvejInfoBox").style.display = "block";
+      visEvaNetBoks(admNr, lat, lon);
       getKmAtPoint(lat, lon, statsvejData).then(kmText => {
         if (kmText === "__VD_NEDE__") {
           statsvejInfoEl.innerHTML += `<br><span style="color:#e67e22;font-size:11px">⚠️ Km-pæle utilgængelige — VD's API er midlertidigt nede<br>Brug kortlaget 📍 <em>Km-markeringer (VD)</em> som alternativ</span>`;
@@ -5592,6 +5669,7 @@ function visStatsvejBox(statsvejData, lat, lon) {
     statsvejInfoEl.innerHTML = "";
     document.getElementById("statsvejInfoBox").style.display = "none";
   }
+  if (!hasStatsvej) rydEvaNetBoks();
 }
 
 // Manuelle vejstrækninger — bruges som fallback når CVF WMS returnerer tomt
