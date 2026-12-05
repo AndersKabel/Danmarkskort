@@ -848,7 +848,14 @@ function rydEvaNetBoks() {
   if (el) { el.innerHTML = ""; el.style.display = "none"; }
 }
 
-function visEvaNetBoks(admNr, lat, lon) {
+// Forgrening ud fra søgenøglen, fx "M14 N 34/6 F12" -> "F12"; uden F = "F0"
+function _kmForgrening(k) {
+  var t = k.split(" ");
+  for (var i = 2; i < t.length; i++) if (/^F\d+[A-Z]?$/.test(t[i])) return t[i];
+  return "F0";
+}
+
+function visEvaNetBoks(admNr, lat, lon, forgrening) {
   var token = ++_evaToken;
   var el = _evaBoks();
   if (!el) return;
@@ -871,13 +878,21 @@ function visEvaNetBoks(admNr, lat, lon) {
       });
     }
     var liste = (_kmPaeleVej && _kmPaeleVej.get(vej)) || [];
-    var cosLat = Math.cos(lat * Math.PI / 180), best = null, bd = Infinity;
-    for (var i = 0; i < liste.length; i++) {
-      var dy = (liste[i][4] - lat) * 111320, dx = (liste[i][5] - lon) * 111320 * cosLat;
-      var d = dx * dx + dy * dy;
-      if (d < bd) { bd = d; best = liste[i]; }
+    var cosLat = Math.cos(lat * Math.PI / 180);
+    // Nærmeste km-pæl; findes VD's forgrening (fx F12) inden for 150 m, bruges den først
+    function naermeste(kunF) {
+      var b = null, bd = Infinity;
+      for (var i = 0; i < liste.length; i++) {
+        if (kunF && _kmForgrening(liste[i][0]) !== kunF) continue;
+        var dy = (liste[i][4] - lat) * 111320, dx = (liste[i][5] - lon) * 111320 * cosLat;
+        var d = dx * dx + dy * dy;
+        if (d < bd) { bd = d; b = liste[i]; }
+      }
+      return (b && Math.sqrt(bd) <= 150) ? b : null;
     }
-    if (!best || Math.sqrt(bd) > 150) { el.innerHTML = ""; el.style.display = "none"; return; }
+    var vdF = (forgrening != null && String(forgrening).trim() !== "") ? "F" + String(forgrening).trim().toUpperCase() : null;
+    var best = (vdF && naermeste(vdF)) || naermeste(null);
+    if (!best) { el.innerHTML = ""; el.style.display = "none"; return; }
     var kopi = evaNetKopiTekst(best[1]);
     var h = '<div class="evanet-top"><span><strong>Eva.Net:</strong> ' + (best[6] || best[1]) + '</span>' +
             '<button type="button" class="evanet-kopier" title="Kopierer: ' + kopi + '">Kopier til Eva.Net</button></div>';
@@ -5678,7 +5693,7 @@ function visStatsvejBox(statsvejData, lat, lon) {
 
     if (hasStatsvej) {
       document.getElementById("statsvejInfoBox").style.display = "block";
-      visEvaNetBoks(admNr, lat, lon);
+      visEvaNetBoks(admNr, lat, lon, forgrening);
       getKmAtPoint(lat, lon, statsvejData).then(kmText => {
         if (kmText === "__VD_NEDE__") {
           statsvejInfoEl.innerHTML += `<br><span style="color:#e67e22;font-size:11px">⚠️ Km-pæle utilgængelige — VD's API er midlertidigt nede<br>Brug kortlaget 📍 <em>Km-markeringer (VD)</em> som alternativ</span>`;
