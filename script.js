@@ -5171,12 +5171,14 @@ function quickStrandSearch(query) {
  * doSearch => kombinerer adresser, stednavne, specialsteder,
  * navngivne veje, strandposter og udenlandske ORS-adresser
  ***************************************************/
-// Stednavne-søgningen (GSearch) — se doSearch. false = intet kald.
-const STEDNAVNE_AKTIV = false;
+// Stednavne-søgningen — Danske Stednavne via Bifrost (vd-proxy /stednavne,
+// nøglen BIFROST_KEY ligger i workeren). false = intet kald.
+const STEDNAVNE_AKTIV = true;
 
 function doSearch(query, listElement) {
   console.log("doSearch:", JSON.stringify(query), "| customPlaces:", customPlaces.length, customPlaces.map(p=>p.navn));
-  let stedUrl = `https://api.dataforsyningen.dk/rest/gsearch/v2.0/stednavn?q=${encodeURIComponent(query)}&limit=50&token=a63a88838c24fc85d47f32cde0ec0144`;
+  // GSearch (api.dataforsyningen.dk/rest/gsearch) lukkede 26/11-2026 — nu Bifrost via vd-proxy
+  let stedUrl = `${VD_PROXY}/stednavne?q=${encodeURIComponent(query)}&limit=20`;
   // DAWA's /navngivneveje lukkede 1/10-2026. Veje kommer nu med i
   // Adressevælgerens resultater (addrPromise), så der hentes ikke længere
   // en separat vejliste her.
@@ -5282,11 +5284,13 @@ function doSearch(query, listElement) {
     addrPromise = avSoeg(query, 50)
       .catch(err => { console.error("Adresser fejl:", err); return []; });
 
-    // Stednavne (GSearch) er slået fra: Dataforsyningen lukkede GSearch ved
-    // migreringen 26/11-30/11-2026 (svarer 403). Erstattes af Bifrost, når
-    // der er en ny nøgle. Sæt STEDNAVNE_AKTIV = true for at slå det gamle til.
+    // Stednavne fra Bifrost via vd-proxy. Fejler opslaget, vises bare ingen
+    // stednavne — adresser og veje kommer stadig. STEDNAVNE_AKTIV = false slår fra.
     stedPromise = !STEDNAVNE_AKTIV ? Promise.resolve({}) : fetch(stedUrl)
-      .then(r => r.json())
+      .then(r => r.json().then(j => {
+        if (!r.ok) console.warn("Stednavne (Bifrost):", j?.error || r.status);
+        return r.ok ? j : {};
+      }))
       .catch(err => { console.error("Stednavne fejl:", err); return {}; });
 
     roadPromise = Promise.resolve([]);
@@ -5334,7 +5338,20 @@ function doSearch(query, listElement) {
     let stedResults = [];
     if (stedData) {
       let raw = [];
-      if (Array.isArray(stedData.results)) {
+      if (Array.isArray(stedData.matches)) {
+        // Bifrost: point i EPSG:25832 — placeMarkerAndZoom omregner selv
+        raw = stedData.matches.map(m => {
+          const c = m.components || {};
+          const navn = m.result || c.stednavn || "";
+          const type = String(c.type || "").trim();
+          return {
+            type: "stednavn",
+            navn: type && !navn.toLowerCase().includes(type.toLowerCase()) ? `${navn} (${type})` : navn,
+            bbox: null,
+            geometry: m.point || null
+          };
+        }).filter(r => r.geometry && Array.isArray(r.geometry.coordinates));
+      } else if (Array.isArray(stedData.results)) {
         raw = stedData.results.map(result => ({
           type: "stednavn",
           navn: result.visningstekst || result.navn,
