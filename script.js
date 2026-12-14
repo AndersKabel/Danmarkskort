@@ -5171,6 +5171,9 @@ function quickStrandSearch(query) {
  * doSearch => kombinerer adresser, stednavne, specialsteder,
  * navngivne veje, strandposter og udenlandske ORS-adresser
  ***************************************************/
+// Stednavne-søgningen (GSearch) — se doSearch. false = intet kald.
+const STEDNAVNE_AKTIV = false;
+
 function doSearch(query, listElement) {
   console.log("doSearch:", JSON.stringify(query), "| customPlaces:", customPlaces.length, customPlaces.map(p=>p.navn));
   let stedUrl = `https://api.dataforsyningen.dk/rest/gsearch/v2.0/stednavn?q=${encodeURIComponent(query)}&limit=50&token=a63a88838c24fc85d47f32cde0ec0144`;
@@ -5279,7 +5282,10 @@ function doSearch(query, listElement) {
     addrPromise = avSoeg(query, 50)
       .catch(err => { console.error("Adresser fejl:", err); return []; });
 
-    stedPromise = fetch(stedUrl)
+    // Stednavne (GSearch) er slået fra: Dataforsyningen lukkede GSearch ved
+    // migreringen 26/11-30/11-2026 (svarer 403). Erstattes af Bifrost, når
+    // der er en ny nøgle. Sæt STEDNAVNE_AKTIV = true for at slå det gamle til.
+    stedPromise = !STEDNAVNE_AKTIV ? Promise.resolve({}) : fetch(stedUrl)
       .then(r => r.json())
       .catch(err => { console.error("Stednavne fejl:", err); return {}; });
 
