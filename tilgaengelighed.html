@@ -665,7 +665,42 @@
 <!-- proj4 bruges til at omregne Adressevælgerens UTM32-koordinater -->
 <script src="lib/proj4.js"></script>
 <script>
-  const WORKER = "https://danmarkskort-sp.danmarkskortet.workers.dev";
+// ── Egen server med Cloudflare som reserve (15/12-2026) ──────────
+// Kortet bruger nu vores egen server (*.danmarkskortet.com, fast IP).
+// Svarer den ikke (netværksfejl), prøves samme kald automatisk på den
+// gamle Cloudflare-adresse, og den nye springes over i 5 minutter.
+// Gælder alle fetch-kald til de tre proxyer — også fra leverandoer-modul.js.
+(function () {
+  if (window.__proxyReserveAktiv) return;
+  window.__proxyReserveAktiv = true;
+  const RESERVE = {
+    "https://vd-proxy.danmarkskortet.com":        "https://vd-proxy.danmarkskortet.workers.dev",
+    "https://bbr-proxy.danmarkskortet.com":       "https://bbr-proxy.danmarkskortet.workers.dev",
+    "https://danmarkskort-sp.danmarkskortet.com": "https://danmarkskort-sp.danmarkskortet.workers.dev",
+  };
+  const PAUSE_MS = 5 * 60 * 1000;
+  const nedeTil = {};
+  const origFetch = window.fetch.bind(window);
+  window.fetch = async function (input, init) {
+    const url = typeof input === "string" ? input
+              : (input instanceof URL ? input.href : null);
+    const base = url && Object.keys(RESERVE).find(b => url === b || url.startsWith(b + "/") || url.startsWith(b + "?"));
+    if (!base) return origFetch(input, init);
+    const reserveUrl = RESERVE[base] + url.slice(base.length);
+    if (nedeTil[base] && Date.now() < nedeTil[base]) return origFetch(reserveUrl, init);
+    try {
+      return await origFetch(url, init);
+    } catch (e) {
+      if (e && e.name === "AbortError") throw e;   // timeout/afbrudt af kalderen — ikke serverfejl
+      nedeTil[base] = Date.now() + PAUSE_MS;
+      console.warn("[proxy] Egen server svarer ikke — bruger Cloudflare i 5 min:", base);
+      return origFetch(reserveUrl, init);
+    }
+  };
+})();
+</script>
+<script>
+  const WORKER = "https://danmarkskort-sp.danmarkskortet.com";
 
   // ── State ──────────────────────────────────────────────────────
   let _vognNr        = sessionStorage.getItem("lev_vognNr") || "";
