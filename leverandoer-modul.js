@@ -8,7 +8,7 @@
    ================================================================ */
 
 // ── KONFIGURATION ────────────────────────────────────────────────
-const LEV_SP_WORKER = "https://danmarkskort-sp.danmarkskortet.workers.dev";
+const LEV_SP_WORKER = "https://danmarkskort-sp.danmarkskortet.com"; // Cloudflare-reserve håndteres i script.js
 
 // Leverandør-kategorier (eksterne firmaer)
 const LEV_KATEGORIER = [
