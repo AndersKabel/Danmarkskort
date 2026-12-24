@@ -1335,8 +1335,46 @@ async function _levFlytVognDialog(levId, vognId, fraAdrId) {
   }
 }
 
+// Leverandører på samme adresse (21/12-2026): markørerne lå præcis oven på
+// hinanden, så kun den øverste kunne ses. Adresser med samme koordinat
+// (afrundet til ca. 1 m) får hver sin plads i en lille række/cirkel om
+// punktet. Kun IKONET flyttes nogle pixels (via iconAnchor) — markørens
+// position er stadig den rigtige adresse. Samme leverandør i begge
+// kategorilag beholder samme plads, så de to lag stadig dækker hinanden.
+function _levSammeStedNoegle(adr) {
+  return Number(adr.lat).toFixed(5) + "," + Number(adr.lon).toFixed(5);
+}
+
+function _levSammeStedForskydning(i, n) {
+  if (n < 2) return [0, 0];
+  // Afstand så 22 px-ikoner ikke overlapper (korde >= 24 px)
+  const r = Math.max(13, 12 / Math.sin(Math.PI / n));
+  // To: side om side. Flere: cirkel startende foroven.
+  const start = n === 2 ? Math.PI : -Math.PI / 2;
+  const v = start + i * 2 * Math.PI / n;
+  return [Math.round(r * Math.cos(v)), Math.round(r * Math.sin(v))];
+}
+
 function _levBuildMarkers() {
   LEV_KATEGORIER.forEach(k => _levKatLag[k.id].clearLayers());
+
+  // Første gennemløb: find adresser der deler koordinat. Tæller kun
+  // adresser der faktisk får en markør (samme betingelser som nedenfor).
+  const _sted = new Map();   // nøgle -> antal adresser
+  const _plads = new Map();  // adr-objekt -> index på stedet
+  (_levData || []).filter(l => l.aktiv !== false).forEach(lev => {
+    const kategorier = (lev.kategorier?.length ? lev.kategorier : (lev.kategori ? [lev.kategori] : []));
+    if (!kategorier.length) return;
+    (lev.arbejdsAdresser || []).forEach(adr => {
+      if (!adr.lat || !adr.lon) return;
+      const adrKategorier = (adr.kategorier?.length) ? adr.kategorier : kategorier;
+      if (!adrKategorier.some(katId => _levKatLag[katId])) return;
+      const k = _levSammeStedNoegle(adr);
+      const i = _sted.get(k) || 0;
+      _plads.set(adr, i);
+      _sted.set(k, i + 1);
+    });
+  });
 
   (_levData || []).filter(l => l.aktiv !== false).forEach(lev => {
     // Støt både nyt (kategorier[]) og gammelt (kategori) format
@@ -1349,6 +1387,10 @@ function _levBuildMarkers() {
       // Brug adressens egne kategorier hvis sat, ellers arv fra leverandøren
       const adrKategorier = (adr.kategorier?.length) ? adr.kategorier : kategorier;
 
+      // Ikonets forskydning hvis flere leverandører deler koordinaten
+      const forskyd = _levSammeStedForskydning(
+        _plads.get(adr) || 0, _sted.get(_levSammeStedNoegle(adr)) || 1);
+
       // Én markør per kategori-lag
       adrKategorier.forEach(katId => {
         const katLag = _levKatLag[katId];
@@ -1356,7 +1398,7 @@ function _levBuildMarkers() {
 
         let closeTimer = null;
         let isFullOpen = false;
-        const marker = L.marker([adr.lat, adr.lon], { icon: _levIcon(lev, katId, adr) })
+        const marker = L.marker([adr.lat, adr.lon], { icon: _levIcon(lev, katId, adr, forskyd) })
           .bindPopup(_levMiniPopupHTML(lev, adr), { maxWidth: 280, className: "lev-leaflet-popup" })
           .on("mouseover", function () {
             if (isFullOpen) return;
@@ -1538,7 +1580,10 @@ function _levTilgBuildMarkers(aktive) {
   });
 }
 
-function _levIcon(lev, katId, adr) {
+// forskyd = [dx, dy] i pixels (valgfri, se _levSammeStedForskydning).
+// Uden forskyd er ikonet præcis som før.
+function _levIcon(lev, katId, adr, forskyd) {
+  const [dx, dy] = Array.isArray(forskyd) ? forskyd : [0, 0];
   const kat     = LEV_KATEGORIER.find(k => k.id === (katId || lev.kategorier?.[0] || lev.kategori));
   const initial = kat ? kat.ikon : (lev.navn || "?")[0].toUpperCase();
   // UAD slaar leverandoerens egen farve, saa det ses paa afstand.
@@ -1549,7 +1594,9 @@ function _levIcon(lev, katId, adr) {
   return L.divIcon({
     className:   "",
     html:        `<div class="lev-marker-icon" style="background:${color}"${uadStatus ? ' title="Ude af drift"' : ""}>${initial}</div>`,
-    iconSize:    [22, 22], iconAnchor: [11, 11], popupAnchor: [0, -14]
+    // iconAnchor flytter ikonet (dx, dy); popupAnchor er relativ til
+    // ankeret og følger med, så popup'en åbner over det rigtige ikon.
+    iconSize:    [22, 22], iconAnchor: [11 - dx, 11 - dy], popupAnchor: [dx, dy - 14]
   });
 }
 
