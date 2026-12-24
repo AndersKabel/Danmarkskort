@@ -2453,6 +2453,39 @@ function hentPostnumreGeo() {
   return _postnumreGeoP;
 }
 
+// Stednavne i søgelisten (24/12-2026): Bifrost giver kun kommune, ikke
+// postnummer. Postnummeret findes her ud fra stednavnets punkt og
+// postnumre.geojson (punkt-i-flade, ingen ekstra netværkskald). Ligger
+// punktet uden for alle postnumre (fx på vand), vises kommunen fra Bifrost.
+var _stedPostnrGeo = null;      // sættes når postnumre.geojson er hentet
+var _stedPostnrBbox = null;     // [minX,minY,maxX,maxY] pr. postnummer, bygges én gang
+function _postnrVedPunkt(lat, lon) {
+  var feats = _stedPostnrGeo && _stedPostnrGeo.features;
+  if (!feats || typeof turf === "undefined") return null;
+  if (!_stedPostnrBbox) _stedPostnrBbox = feats.map(function(f) {
+    try { return turf.bbox(f); } catch (e) { return null; }
+  });
+  var pt = turf.point([lon, lat]);
+  for (var i = 0; i < feats.length; i++) {
+    var b = _stedPostnrBbox[i];
+    if (!b || lon < b[0] || lon > b[2] || lat < b[1] || lat > b[3]) continue;
+    try { if (turf.booleanPointInPolygon(pt, feats[i])) return feats[i].properties || null; } catch (e) {}
+  }
+  return null;
+}
+function _stednavnUndertekst(point, kommuner) {
+  try {
+    var k = point && point.coordinates;
+    if (k && k.length >= 2) {
+      var ll = proj4("EPSG:25832", "EPSG:4326", [Number(k[0]), Number(k[1])]);
+      var p = _postnrVedPunkt(ll[1], ll[0]);
+      if (p && p.nr) return p.nr + " " + (p.navn || "");
+    }
+  } catch (e) { console.warn("Stednavn postnummer:", e); }
+  var kn = (Array.isArray(kommuner) ? kommuner : []).map(function(x) { return x && x.kommune; }).filter(Boolean);
+  return kn.length ? kn.join(" / ") + " Kommune" : "";
+}
+
 
 /***************************************************
  * Disponeringsområder (postnumre)
@@ -5325,6 +5358,13 @@ function doSearch(query, listElement) {
         if (!r.ok) console.warn("Stednavne (Bifrost):", j?.error || r.status);
         return r.ok ? j : {};
       }))
+      // Postnummerfladerne (postnumre.geojson) hentes samtidig, så hvert
+      // stednavn kan vises med postnummer. Svaret (j) sendes uændret videre.
+      // Venter højst 1,5 s på filen første gang; ellers vises kommunen i stedet.
+      .then(j => _stedPostnrGeo ? j : Promise.race([
+        hentPostnumreGeo().then(g => { _stedPostnrGeo = g; return j; }, () => j),
+        new Promise(ok => setTimeout(() => ok(j), 1500))
+      ]))
       .catch(err => { console.error("Stednavne fejl:", err); return {}; });
 
     roadPromise = Promise.resolve([]);
@@ -5382,7 +5422,9 @@ function doSearch(query, listElement) {
             type: "stednavn",
             navn: type && !navn.toLowerCase().includes(type.toLowerCase()) ? `${navn} (${type})` : navn,
             bbox: null,
-            geometry: m.point || null
+            geometry: m.point || null,
+            // Postnummer (eller kommune) vises i listen, så ens navne kan skelnes
+            undertekst: _stednavnUndertekst(m.point, c.kommuner)
           };
         }).filter(r => r.geometry && Array.isArray(r.geometry.coordinates));
       } else if (Array.isArray(stedData.results)) {
@@ -5477,7 +5519,7 @@ function doSearch(query, listElement) {
         const pnrTekst = (obj.postnumre || []).map(p => p.nr + " " + p.navn).join(" · ");
         labelSpan.innerHTML = `🛤️ ${obj.navn}${pnrTekst ? ` <span style="color:#888;font-size:11px">(${pnrTekst})</span>` : ""}`;
       } else if (obj.type === "stednavn") {
-        labelSpan.innerHTML = `📍 ${obj.navn}`;
+        labelSpan.innerHTML = `📍 ${obj.navn}${obj.undertekst ? ` <span style="color:#888;font-size:11px">(${obj.undertekst})</span>` : ""}`;
       } else if (obj.type === "custom") {
         let extra = obj.adresse ? " – " + obj.adresse : "";
         labelSpan.innerHTML = `⭐ ${obj.navn}${extra}`;
