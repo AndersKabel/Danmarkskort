@@ -4808,7 +4808,25 @@ async function _vaerkOpenAdmin() {
   const ok = await _levEnsureLogin();
   if (!ok) return;
   if (!_vaerkData.length) await _vaerkHent(true);
+  _vaerkSoegTekst = "";   // ny åbning = tom søgning (huskes kun inden for samme åbning)
   _vaerkShowListe();
+}
+
+// Søgning i værkstedslisten (24/12-2026). Teksten huskes, så den står der
+// stadig, når listen tegnes igen (fx efter UAD-knappen).
+let _vaerkSoegTekst = "";
+function _vaerkSoegFilter(tekst) {
+  _vaerkSoegTekst = tekst || "";
+  const ord = _vaerkSoegTekst.toLowerCase().split(/\s+/).filter(Boolean);
+  const raekker = document.querySelectorAll("#levPanelBody .vk-raekke");
+  let vist = 0;
+  raekker.forEach(el => {
+    const hit = ord.every(o => el.dataset.soeg.includes(o));
+    el.style.display = hit ? "flex" : "none";
+    if (hit) vist++;
+  });
+  const info = document.getElementById("vkSoegInfo");
+  if (info) info.textContent = ord.length ? `${vist} af ${raekker.length} værksteder` : "";
 }
 
 function _vaerkShowListe() {
@@ -4818,10 +4836,16 @@ function _vaerkShowListe() {
   body.innerHTML = `
     <div style="padding:10px 12px;border-bottom:1px solid #e3e8ee">
       <button id="vkNy" class="lev-btn-primary" style="width:100%">➕ Nyt værksted</button>
+      ${_vaerkData.length ? `<input id="vkSoeg" type="search" placeholder="Søg navn, adresse, postnr, by, telefon…"
+        value="${_esc(_vaerkSoegTekst)}" autocomplete="off"
+        style="width:100%;box-sizing:border-box;margin-top:8px;padding:8px;font-size:13px;border:1px solid #ccc;border-radius:7px">
+      <div id="vkSoegInfo" style="font-size:11px;color:#8a97a5;margin-top:4px"></div>` : ""}
     </div>
     ${_vaerkData.length ? _vaerkData.map(v => {
       const uad = _erUAD(v);
-      return `<div style="padding:9px 12px;border-bottom:1px solid #eef2f6;
+      const soeg = [v.navn, v.vej, v.postnr, v.by, v.telefon, v.hjemmeside]
+        .filter(Boolean).join(" ").toLowerCase();
+      return `<div class="vk-raekke" data-soeg="${_esc(soeg)}" style="padding:9px 12px;border-bottom:1px solid #eef2f6;
                 display:flex;justify-content:space-between;align-items:center;gap:8px">
         <div style="min-width:0">
           <b>${_esc(v.navn)}</b>${uad ? ` <span style="color:#e74c3c;font-size:11px">UAD</span>` : ""}
@@ -4843,6 +4867,12 @@ function _vaerkShowListe() {
   `;
 
   document.getElementById("vkNy").addEventListener("click", () => _vaerkShowForm(null));
+  const soegFelt = document.getElementById("vkSoeg");
+  if (soegFelt) {
+    soegFelt.addEventListener("input", () => _vaerkSoegFilter(soegFelt.value));
+    _vaerkSoegFilter(soegFelt.value);
+    soegFelt.focus();
+  }
   body.querySelectorAll(".vk-ret").forEach(b => b.addEventListener("click", () =>
     _vaerkShowForm(_vaerkData.find(v => v.id === b.dataset.id) || null)));
   body.querySelectorAll(".vk-uad").forEach(b => b.addEventListener("click", async () => {
