@@ -500,7 +500,9 @@ async function resolveRouteCoord(text, cachedCoord) {
     // Adressevælgeren (DAWA lukkede 1/10-2026). Adresser foretrækkes frem
     // for veje, når der er skrevet noget uden at vælge fra listen.
     const fund = await avSoeg(text, 5);
-    const valgt = fund.find(f => f.type !== "navngivenvejpostnummer") || fund[0];
+    // Reservesøgningen (DAR) bruges kun, når adressen er entydig — ellers ORS
+    const valgt = (fund[0]?.reserve && !fund[0].entydig) ? null
+      : fund.find(f => f.type !== "navngivenvejpostnummer") || fund[0];
     const coord = valgt ? await _avRuteKoord(valgt) : null;
     if (coord) return coord;
 
@@ -3802,17 +3804,88 @@ function _avSti(type) {
   return "adresser";
 }
 
+// ── Reserve når Adressevælgeren er nede (2/1-2027) ───────────────
+// Svarer Adressevælgeren ikke (nedbrud, timeout eller afvist token), søges
+// der i stedet i DAR via vd-proxy, og Adressevælgeren springes over i 1
+// minut, så hvert tastetryk ikke først skal vente på en fejl. Derefter
+// prøves den igen af sig selv. Virker den, er alt som før.
+//   _avTilstand: "ok" | "reserve" | "nede" — bruges til beskeden i søgelisten
+const AV_PAUSE_MS   = 60 * 1000;
+const AV_TIMEOUT_MS = 8000;
+let _avNedeTil  = 0;
+let _avTilstand = "ok";
+
+const _avErNede = () => Date.now() < _avNedeTil;
+
+function _avMarkerNede(aarsag) {
+  _avNedeTil = Date.now() + AV_PAUSE_MS;
+  console.warn("[adresser] Adressevælgeren svarer ikke — bruger DAR i 1 min:", aarsag);
+  const fejl = new Error("Adressevælger nede: " + aarsag);
+  fejl.avNede = true;
+  return fejl;
+}
+
+// Selve kaldet til Adressevælgeren. Fejl med avNede = true betyder, at
+// tjenesten er nede — andre fejl (fx ugyldig søgning) gives videre som før.
+async function _avKald(url) {
+  if (_avErNede()) {
+    const fejl = new Error("Adressevælger nede (pause)");
+    fejl.avNede = true;
+    throw fejl;
+  }
+  const ctrl  = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), AV_TIMEOUT_MS);
+  try {
+    let r, data;
+    try {
+      r = await fetch(url, { signal: ctrl.signal });
+      if (r.ok) data = await r.json();
+    } catch (e) {
+      // Ved nedbrud mangler CORS-headeren, så browseren giver en TypeError
+      throw _avMarkerNede(e.name === "AbortError" ? "timeout" : e.message);
+    }
+    if (r.status >= 500 || [401, 403, 429].includes(r.status)) throw _avMarkerNede("HTTP " + r.status);
+    if (!r.ok) throw new Error("Adressevælger: " + r.status);
+    if (data.status === "fejl") {
+      const besked = data.beskrivelse || "ukendt fejl";
+      if (/token/i.test(besked)) throw _avMarkerNede(besked);
+      throw new Error(besked);
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Søgning. Returnerer [{tekst, id, type}] — uden koordinater.
+// Er Adressevælgeren nede, kommer resultaterne fra DAR (reserve: true).
 async function avSoeg(query, maksimum) {
+  try {
+    const fund = await _avSoegPrimaer(query, maksimum);
+    _avTilstand = "ok";
+    return fund;
+  } catch (e) {
+    if (!e.avNede) throw e;
+    try {
+      const fund = await _darReserveSoeg(query, maksimum || 20);
+      _avTilstand = "reserve";
+      return fund;
+    } catch (e2) {
+      _avTilstand = "nede";
+      console.error("[adresser] Reservesøgning i DAR fejlede også:", e2);
+      throw e;
+    }
+  }
+}
+
+// Kun Adressevælgeren, uden reserve (bruges af Find X, som selv søger i DAR)
+async function _avSoegPrimaer(query, maksimum) {
   const q = String(query || "").trim();
   // Adressevælgeren afviser søgninger over 73 tegn
   if (!q || q.length > 73) return [];
   const url = `${AV_BASE}/adresser/soeg?tekst=${encodeURIComponent(q)}`
             + `&token=${AV_TOKEN}&maksimum=${maksimum || 20}`;
-  const r = await fetch(url);
-  if (!r.ok) throw new Error("Adressevælger: " + r.status);
-  const data = await r.json();
-  if (data.status === "fejl") throw new Error(data.beskrivelse || "ukendt fejl");
+  const data = await _avKald(url);
   return (data.fund || []).map(f => ({
     tekst: f.titel, id: f.id, type: f.type
   }));
@@ -3821,11 +3894,224 @@ async function avSoeg(query, maksimum) {
 // Detaljer på ét resultat. Returnerer det rå svar — _adrFelter og
 // _avKoordinater forstår begge indpakninger.
 async function avDetaljer(id, type) {
-  const r = await fetch(`${AV_BASE}/${_avSti(type)}/${encodeURIComponent(id)}?token=${AV_TOKEN}`);
-  if (!r.ok) throw new Error("Adressevælger: " + r.status);
-  const data = await r.json();
-  if (data.status === "fejl") throw new Error(data.beskrivelse || "ukendt fejl");
-  return data;
+  // Resultater fra reservesøgningen slås op i DAR, også hvis
+  // Adressevælgeren er kommet op igen i mellemtiden
+  if (String(id).startsWith("dar:")) return _darReserveDetaljer(id);
+  return _avKald(`${AV_BASE}/${_avSti(type)}/${encodeURIComponent(id)}?token=${AV_TOKEN}`);
+}
+
+// Deler en søgetekst op: "Vestergade 12A, 7100 Vejle" ->
+// { navn: "Vestergade", nr: "12A", postnr: "7100", by: "vejle" }
+function _darDelSoegning(query) {
+  let s = String(query || "").trim().replace(/\s+/g, " ");
+  let postnr = "", by = "", nr = "";
+  const p = s.match(/^(.*?)[\s,]+(\d{4})(?:\s+([^\d,]+))?$/);
+  if (p) { s = p[1].replace(/[\s,]+$/, ""); postnr = p[2]; by = (p[3] || "").trim(); }
+  const dele = s.split(",").map(x => x.trim());
+  let navn = dele[0];
+  // Uden postnummer kan byen stå efter et komma: "Vestergade 12, Vejle"
+  if (!postnr && dele.length > 1) {
+    const sidst = dele[dele.length - 1];
+    if (/^\p{L}[^\d]{2,}$/u.test(sidst)) by = sidst;
+  }
+  const h = navn.match(/^(.+)\s(\d{1,3})\s?(\p{L})?(?:\s+(.*))?$/u);
+  if (h) {
+    navn = h[1];
+    nr   = h[2] + (h[3] || "").toUpperCase();
+    if (!postnr && !by && h[4] && /^\p{L}[^\d]{2,}$/u.test(h[4])) by = h[4];   // "Vestergade 12 Vejle"
+  }
+  by = by.replace(/\s+Kommune$/i, "").toLocaleLowerCase("da-DK");
+  return { navn, nr, postnr, by };
+}
+
+// Kommuner (koder) som postnummeret/byen hører til — fra postnumre.geojson
+async function _darKommunerFor(postnr, by) {
+  const ud = new Set();
+  if (!postnr && !by) return ud;
+  try {
+    const g = await hentPostnumreGeo();
+    (g.features || []).forEach(f => {
+      const pr = f.properties || {};
+      const navn = String(pr.navn || "").toLocaleLowerCase("da-DK");
+      if (postnr ? String(pr.nr) === postnr : navn.startsWith(by)) ud.add(pr.kommune);
+    });
+  } catch (e) { /* uden filen sorteres der bare ikke efter kommune */ }
+  return ud;
+}
+
+// Veje i DAR. Findes der veje med præcis det skrevne navn, og er der også
+// skrevet husnummer, postnummer eller by, bruges kun dem. Veje i den
+// skrevne by/postnummer kommer først (og er alene, når der er nogen).
+async function _darReserveVeje(del) {
+  const find = async navn => {
+    const nu = new Date().toISOString();
+    const svar = await Promise.all(_vejVarianter(navn).map(s =>
+      _dafQuery("DAR", `query($t: DafDateTime, $s: String!) {
+        DAR_NavngivenVej(first: 500, virkningstid: $t, registreringstid: $t,
+          where: { vejnavn: { startsWith: $s }, status: { in: ["2","3"] } }) {
+          nodes { id_lokalId vejnavn administreresAfKommune }
+        }
+      }`, { t: nu, s })));
+    const unikke = new Map();
+    svar.forEach(d => (d?.DAR_NavngivenVej?.nodes || [])
+      .forEach(n => { if (n.vejnavn) unikke.set(n.id_lokalId, n); }));
+    return [...unikke.values()];
+  };
+  let { navn, nr, postnr, by } = del;
+  let veje = await find(navn);
+  // "Vestergade Vejle": intet fund på det hele — prøv sidste ord som by
+  if (!veje.length && !nr && !postnr && !by && /\s/.test(navn)) {
+    const i = navn.lastIndexOf(" ");
+    by   = navn.slice(i + 1).toLocaleLowerCase("da-DK");
+    navn = navn.slice(0, i);
+    veje = await find(navn);
+  }
+  const lav = s => String(s).toLocaleLowerCase("da-DK");
+  const praecis = veje.filter(v => lav(v.vejnavn) === lav(navn));
+  if (praecis.length && (nr || postnr || by)) veje = praecis;
+
+  const kommuner = await _darKommunerFor(postnr, by);
+  const iKommune = veje.filter(v => kommuner.has(v.administreresAfKommune));
+  veje.sort((a, b) =>
+    (kommuner.has(b.administreresAfKommune) - kommuner.has(a.administreresAfKommune))
+    || ((lav(b.vejnavn) === lav(navn)) - (lav(a.vejnavn) === lav(navn)))
+    || a.vejnavn.localeCompare(b.vejnavn, "da"));
+  return { veje, iKommune, by };
+}
+
+// Husnumre på en eller flere veje
+async function _darReserveHusnumre(veje, nr) {
+  const nu = new Date().toISOString();
+  const felter = `adgangspunkt husnummertekst vejmidte adgangsadressebetegnelse
+        husnummerHoererTilNavngivenVej { vejnavn }
+        husnummerHoererTilIPostnummer { postnr navn }`;
+  // Få veje: "1" finder også 10, 12 … mens der skrives. Mange veje: kun
+  // nummeret selv og dets bogstaver (12, 12A, 12B …), så intet skæres af.
+  const faa  = veje.length <= 3;
+  const numre = /\p{L}$/u.test(nr) ? [nr]
+    : [nr, ..."ABCDEFGHIJKLMNOPQRSTUVWXYZÆØÅ"].map((b, i) => i ? nr + b : nr);
+  const bidder = [];
+  for (let i = 0; i < Math.min(veje.length, 500); i += 100) {
+    bidder.push(veje.slice(i, i + 100).map(v => v.id_lokalId));
+  }
+  try {
+    const svar = await Promise.all(bidder.map(ids => _dafQuery("flexibleCurrent",
+      `query($t: DafDateTime!, $v: [String!]${faa ? ", $n: String!" : ", $n: [String!]"}) {
+        DAR_Husnummer(first: 1000, virkningstid: $t,
+          where: { navngivenVej: { in: $v }, status: { in: ["2","3"] },
+                   husnummertekst: { ${faa ? "startsWith" : "in"}: $n } }) {
+          nodes { ${felter} }
+        }
+      }`, { t: nu, v: ids, n: faa ? nr : numre })));
+    return svar.flatMap(d => d?.DAR_Husnummer?.nodes || []);
+  } catch (e) {
+    // Nødvej: én vej ad gangen (samme forespørgsel som vd-proxy bruger)
+    console.warn("[adresser] Samlet husnummeropslag fejlede — slår vejene op enkeltvis:", e.message);
+    const svar = await Promise.all(veje.slice(0, 15).map(v => _dafQuery("flexibleCurrent",
+      `query($t: DafDateTime!, $v: String!) {
+        DAR_Husnummer(first: 1000, virkningstid: $t,
+          where: { navngivenVej: { eq: $v }, status: { in: ["2","3"] } }) {
+          nodes { ${felter} }
+        }
+      }`, { t: nu, v: v.id_lokalId })));
+    return svar.flatMap(d => d?.DAR_Husnummer?.nodes || [])
+      .filter(h => faa ? String(h.husnummertekst).startsWith(nr) : numre.includes(h.husnummertekst));
+  }
+}
+
+const _darReserveCache = new Map();   // id -> husnummer eller vej fra søgningen
+
+// Samme returformat som avSoeg: [{tekst, id, type}]. Derudover reserve: true
+// og entydig (false når adressen findes i flere byer — bruges af ruten).
+async function _darReserveSoeg(query, maks) {
+  const q = String(query || "").trim();
+  if (q.length < 2 || q.length > 100) return [];
+  const del = _darDelSoegning(q);
+  if (del.navn.length < 2) return [];
+  const { veje, iKommune, by } = await _darReserveVeje(del);
+  if (!veje.length) return [];
+  if (_darReserveCache.size > 5000) _darReserveCache.clear();
+
+  if (!del.nr) {
+    // Kun vejnavn: en linje pr. vej med kommunen efter komma
+    const kom   = await _kommuneNavne();
+    const liste = iKommune.length ? veje.filter(v => iKommune.includes(v)) : veje;
+    return liste.slice(0, maks).map(v => {
+      const id = "dar:vej:" + v.id_lokalId;
+      _darReserveCache.set(id, v);
+      const k = kom[v.administreresAfKommune];
+      return { tekst: v.vejnavn + (k ? `, ${k} Kommune` : ""), id,
+               type: "navngivenvejpostnummer", reserve: true, entydig: liste.length === 1 };
+    });
+  }
+
+  let hus = (await _darReserveHusnumre(veje, del.nr)).filter(h => h.adgangspunkt && h.adgangsadressebetegnelse);
+  const pnr = h => h.husnummerHoererTilIPostnummer || {};
+  if (del.postnr) {
+    // Hel adresse: kun det skrevne postnummer og nummer (evt. med bogstav).
+    // Ellers kunne "12" stille og roligt blive til "120".
+    const rigtig = new RegExp("^" + del.nr + "\\p{L}?$", "u");
+    hus = hus.filter(h => String(pnr(h).postnr) === del.postnr && rigtig.test(h.husnummertekst));
+  } else if (by) {
+    hus = hus.filter(h => String(pnr(h).navn || "").toLocaleLowerCase("da-DK").startsWith(by));
+  }
+  const tal = h => parseInt(h.husnummertekst, 10) || 0;
+  hus.sort((a, b) =>
+    ((b.husnummertekst === del.nr) - (a.husnummertekst === del.nr))
+    || (tal(a) - tal(b))
+    || a.husnummertekst.localeCompare(b.husnummertekst, "da")
+    || String(pnr(a).postnr).localeCompare(String(pnr(b).postnr)));
+  const praecise = hus.filter(h => h.husnummertekst === del.nr);
+  const set = new Set();
+  return hus.filter(h => !set.has(h.adgangsadressebetegnelse) && set.add(h.adgangsadressebetegnelse))
+    .slice(0, maks).map(h => {
+      const id = `dar:hus:${h.adgangspunkt}:${h.husnummertekst}`;
+      _darReserveCache.set(id, h);
+      return { tekst: h.adgangsadressebetegnelse, id, type: "husnummer",
+               reserve: true, entydig: praecise.length === 1 };
+    });
+}
+
+// Detaljer på et reserve-resultat i Adressevælgerens format, så
+// _avKoordinater, _adrFelter og _avRuteKoord virker uændret.
+async function _darReserveDetaljer(id) {
+  const n = _darReserveCache.get(id);
+  if (!n) throw new Error("Reserve-resultatet er udløbet — søg igen");
+
+  if (String(id).startsWith("dar:vej:")) {
+    const geometri = await _hentVejGeometri({ kilde: "dar", id: n.id_lokalId });
+    // Postnummer ud fra punktet midt på vejen (samme punkt som markøren)
+    let postnr = "", postdistrikt = "";
+    try {
+      const linjer = geometri?.coordinates || [];
+      const l = linjer.reduce((a, b) => (b.length > a.length ? b : a), []);
+      const m = l[Math.floor(l.length / 2)];
+      if (m) {
+        const pkt = turf.point(proj4("EPSG:25832", "EPSG:4326", [Number(m[0]), Number(m[1])]));
+        const f = ((await hentPostnumreGeo()).features || [])
+          .find(x => turf.booleanPointInPolygon(pkt, x));
+        if (f) { postnr = f.properties.nr || ""; postdistrikt = f.properties.navn || ""; }
+      }
+    } catch (e) { console.warn("[adresser] Postnummer for vejen kunne ikke findes:", e); }
+    return { navngivenvejpostnummer: { vejnavn: n.vejnavn, postnr, postdistrikt, geometri } };
+  }
+
+  const d = await _dafQuery("DAR", `query($t: DafDateTime, $ids: [String!]) {
+    DAR_Adressepunkt(first: 1, virkningstid: $t, registreringstid: $t,
+      where: { id_lokalId: { in: $ids } }) { nodes { id_lokalId position { wkt } } }
+  }`, { t: new Date().toISOString(), ids: [n.adgangspunkt] });
+  const m = String(d?.DAR_Adressepunkt?.nodes?.[0]?.position?.wkt || "")
+    .match(/(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/);
+  const vm = String(n.vejmidte || "").split("-");   // "kommunekode-vejkode-…"
+  const pn = n.husnummerHoererTilIPostnummer || {};
+  return { husnummer: {
+    vejnavn: n.husnummerHoererTilNavngivenVej?.vejnavn || "",
+    husnummertekst: n.husnummertekst,
+    adgangsadressebetegnelse: n.adgangsadressebetegnelse,
+    postnummer: { postnr: pn.postnr || "", navn: pn.navn || "" },
+    navngivenvejkommunedel: { kommune: vm[0] || "", vejkode: vm[1] || "" },
+    adgangspunkt: { koordinater: m ? { x: Number(m[1]), y: Number(m[2]) } : null }
+  } };
 }
 
 // Trækker lat/lon ud af et Adressevælger-svar og omregner fra UTM32.
@@ -5014,11 +5300,16 @@ function doSearchRoad(query, listElement, inputField, which) {
   // der også på vejnavnet alene, og listen filtreres bagefter på det skrevne.
   const harTal  = /\d/.test(query);
   const navnDel = query.replace(/\s+\S*\d.*$/, "").trim();
-  const avFejl  = err => { console.error("Vejsøgning (Adressevælger):", err); return []; };
+  let   avNede  = false;
+  const avFejl  = err => {
+    if (err.avNede) avNede = true;
+    else console.error("Vejsøgning (Adressevælger):", err);
+    return [];
+  };
   Promise.all([
-    avSoeg(query, 20).catch(avFejl),
+    _avSoegPrimaer(query, 20).catch(avFejl),
     _darVejSoeg(query).catch(err => { console.error("Vejsøgning (DAR):", err); return []; }),
-    (harTal && navnDel && navnDel !== query) ? avSoeg(navnDel, 20).catch(avFejl) : Promise.resolve([])
+    (harTal && navnDel && navnDel !== query) ? _avSoegPrimaer(navnDel, 20).catch(avFejl) : Promise.resolve([])
   ]).then(async ([av, dar, avNavn]) => {
     if (mit !== _vejSoegSeq[which]) return;   // et nyere tastetryk har overhalet os
     if (inputField.value.trim() !== query) return; // feltet er tømt/ændret (fx ×)
@@ -5051,6 +5342,20 @@ function doSearchRoad(query, listElement, inputField, which) {
     if (harTal) items = items.filter(i => _avMatcherTekst(query, i.tekst));
     else        items = items.filter(i => i.kilde !== "avadr" || _avMatcherTekst(query, i.tekst));
 
+    // Adressevælgeren nede: alle veje kommer fra DAR med kommunenavn
+    if (avNede) {
+      try {
+        const res = await avSoeg(navnDel && harTal ? query.replace(/\s+\d{1,3}\p{L}?(?=\s|,|$)/u, "") : query, 40);
+        if (mit !== _vejSoegSeq[which] || inputField.value.trim() !== query) return;
+        items = res.filter(f => f.type === "navngivenvejpostnummer" && f.reserve).map(f => {
+          const m = f.tekst.match(/^(.*), (.+)$/);
+          return { kilde: "dar", id: f.id.replace("dar:vej:", ""), vejnavn: m ? m[1] : f.tekst,
+                   tekst: m ? `${m[1]} (${m[2]})` : f.tekst };
+        });
+        dar = [];
+      } catch (e) { /* DAR-listen ovenfor bruges */ }
+    }
+
     // Veje uden adresser: DAR-veje hvis navn ikke er i Adressevælgerens liste
     const avNavne = new Set(items.map(i => i.vejnavn.toLowerCase()));
     const kunDar  = dar.filter(n => n.vejnavn && !avNavne.has(n.vejnavn.toLowerCase()));
@@ -5061,7 +5366,8 @@ function doSearchRoad(query, listElement, inputField, which) {
         const k = kom[n.administreresAfKommune];
         items.push({
           kilde: "dar", id: n.id_lokalId, vejnavn: n.vejnavn,
-          tekst: `${n.vejnavn} (ingen adresser${k ? ", " + k : ""})`
+          tekst: avNede ? n.vejnavn + (k ? ` (${k} Kommune)` : "")
+                        : `${n.vejnavn} (ingen adresser${k ? ", " + k : ""})`
         });
       });
     }
@@ -5498,6 +5804,20 @@ function doSearch(query, listElement) {
       return getSortPriority(a, query) - getSortPriority(b, query);
     });
 
+    // Besked når Adressevælgeren er nede. Linjen kan ikke vælges og er ikke
+    // med i searchItems, så piletaster og Enter virker som før.
+    const avBesked = foreignOnly ? ""
+      : _avTilstand === "reserve" ? "⚠️ Adressevælgeren er nede – bruger reservesøgning. Skriv vej, nr. og postnr. Etage/dør vises ikke."
+      : _avTilstand === "nede"    ? "⚠️ Adressesøgning er midlertidigt nede. Klik evt. på kortet for at finde adressen."
+      : "";
+    if (avBesked) {
+      const li = document.createElement("li");
+      li.className = "av-besked";
+      li.textContent = avBesked;
+      li.style.cssText = "background:#fff4e0;color:#8a5a00;font-size:12px;line-height:1.3;cursor:default;";
+      listElement.appendChild(li);
+    }
+
     // Byg liste-elementer
     combined.forEach(obj => {
       let li = document.createElement("li");
@@ -5728,7 +6048,7 @@ function doSearch(query, listElement) {
       searchItems.push(li);
     });
 
-    listElement.style.display = combined.length > 0 ? "block" : "none";
+    listElement.style.display = (combined.length > 0 || avBesked) ? "block" : "none";
   })
   .catch(err => console.error("Fejl i doSearch:", err));
 }
